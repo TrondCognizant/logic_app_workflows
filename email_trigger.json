@@ -1,0 +1,328 @@
+{
+    "definition": {
+        "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+        "contentVersion": "1.0.0.0",
+        "triggers": {
+            "When_a_new_email_arrives_in_a_shared_mailbox_(V2)": {
+                "type": "ApiConnection",
+                "inputs": {
+                    "host": {
+                        "connection": {
+                            "referenceName": "office365-3"
+                        }
+                    },
+                    "method": "get",
+                    "path": "/v2/SharedMailbox/Mail/OnNewEmail",
+                    "queries": {
+                        "mailboxAddress": "patchvrfcn@akersolutions.com",
+                        "from": "trond.martin.augustson@akersolutions.com,kiran.kavale@cognizant.com,eivind.birkeland@akersolutions.com,Shripad.Kulkarni3@cognizant.com",
+                        "importance": "Any",
+                        "hasAttachments": false,
+                        "includeAttachments": false,
+                        "subjectFilter": "Patchapplied:",
+                        "folderPath": "Inbox"
+                    }
+                },
+                "recurrence": {
+                    "interval": 1,
+                    "frequency": "Minute"
+                },
+                "runtimeConfiguration": {
+                    "concurrency": {
+                        "runs": 20
+                    }
+                },
+                "splitOn": "@triggerBody()?['value']"
+            }
+        },
+        "actions": {
+            "Compose_PatchId": {
+                "type": "Compose",
+                "inputs": "@trim(last(split(triggerBody()?['subject'], ':')))",
+                "runAfter": {}
+            },
+            "Create_Table_IfMissing": {
+                "type": "ServiceProvider",
+                "inputs": {
+                    "parameters": {
+                        "tableName": "PatchAttempts",
+                        "failIfTableExists": false
+                    },
+                    "serviceProviderConfiguration": {
+                        "connectionName": "azureTables",
+                        "operationId": "createTable",
+                        "serviceProviderId": "/serviceProviders/azureTables"
+                    }
+                },
+                "runAfter": {
+                    "Compose_PatchId": [
+                        "SUCCEEDED"
+                    ]
+                }
+            },
+            "Get_Entity": {
+                "type": "ServiceProvider",
+                "inputs": {
+                    "parameters": {
+                        "tableName": "PatchAttempts",
+                        "partitionKey": "patchAttempt",
+                        "rowKey": "@outputs('Compose_PatchId')"
+                    },
+                    "serviceProviderConfiguration": {
+                        "connectionName": "azureTables",
+                        "operationId": "getEntity",
+                        "serviceProviderId": "/serviceProviders/azureTables"
+                    }
+                },
+                "runAfter": {
+                    "Create_Table_IfMissing": [
+                        "SUCCEEDED"
+                    ]
+                }
+            },
+            "Condition_EntityExists": {
+                "type": "If",
+                "expression": {
+                    "equals": [
+                        "@actions('Get_Entity')?['status']",
+                        "Succeeded"
+                    ]
+                },
+                "actions": {},
+                "else": {
+                    "actions": {
+                        "Create_Entity": {
+                            "type": "ServiceProvider",
+                            "inputs": {
+                                "parameters": {
+                                    "tableName": "PatchAttempts",
+                                    "entity": {
+                                        "PartitionKey": "patchAttempt",
+                                        "RowKey": "@outputs('Compose_PatchId')",
+                                        "createdUtc": "@utcNow()",
+                                        "attemptCount": 0
+                                    },
+                                    "updateMode": "Merge"
+                                },
+                                "serviceProviderConfiguration": {
+                                    "connectionName": "azureTables",
+                                    "operationId": "upsertEntity",
+                                    "serviceProviderId": "/serviceProviders/azureTables"
+                                }
+                            }
+                        }
+                    }
+                },
+                "runAfter": {
+                    "Get_Entity": [
+                        "SUCCEEDED",
+                        "FAILED"
+                    ]
+                }
+            },
+            "HTTP_DB_Validation": {
+                "type": "Http",
+                "inputs": {
+                    "uri": "https://func-patchvrfcnbatch-dev-002-dqdhepduehendqb2.swedencentral-01.azurewebsites.net/api/db_validation_function",
+                    "method": "POST",
+                    "headers": {
+                        "Content-Type": "application/json"
+                    },
+                    "body": {
+                        "patch_id": "@outputs('Compose_PatchId')"
+                    }
+                },
+                "runAfter": {
+                    "Condition_EntityExists": [
+                        "SUCCEEDED"
+                    ]
+                }
+            },
+            "Parse_JSON": {
+                "type": "ParseJson",
+                "inputs": {
+                    "content": "@body('HTTP_DB_Validation')",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "status": {
+                                "type": "string"
+                            }
+                        },
+                        "required": [
+                            "status"
+                        ]
+                    }
+                },
+                "runAfter": {
+                    "HTTP_DB_Validation": [
+                        "SUCCEEDED"
+                    ]
+                }
+            },
+            "If_Success": {
+                "type": "If",
+                "expression": {
+                    "equals": [
+                        "@body('Parse_JSON')['status']",
+                        "success"
+                    ]
+                },
+                "actions": {
+                    "Upsert_ResetCount": {
+                        "type": "ServiceProvider",
+                        "inputs": {
+                            "parameters": {
+                                "tableName": "PatchAttempts",
+                                "entity": {
+                                    "PartitionKey": "patchAttempt",
+                                    "RowKey": "@outputs('Compose_PatchId')",
+                                    "attemptCount": 0,
+                                    "lastStatus": "success",
+                                    "lastUpdatedUtc": "@utcNow()"
+                                },
+                                "updateMode": "Merge"
+                            },
+                            "serviceProviderConfiguration": {
+                                "connectionName": "azureTables",
+                                "operationId": "upsertEntity",
+                                "serviceProviderId": "/serviceProviders/azureTables"
+                            }
+                        }
+                    },
+                    "Send_email_(V4)": {
+                        "type": "ApiConnection",
+                        "inputs": {
+                            "host": {
+                                "connection": {
+                                    "referenceName": "sendgrid"
+                                }
+                            },
+                            "method": "post",
+                            "body": {
+                                "from": "noreply@akersolutions.com",
+                                "to": "kiran.cavale@cognizant.com,jyotirmoy.bhardwaj@akersolutions.com,trond.martin.augustson@akersolutions.com",
+                                "subject": "Patch applied successful: @{outputs('Compose_PatchId')}",
+                                "text": "<p class=\"editor-paragraph\">Patch applied successfully for Patch ID: @{outputs('Compose_PatchId')}</p>",
+                                "ishtml": true
+                            },
+                            "path": "/v4/mail/send"
+                        },
+                        "runAfter": {
+                            "Upsert_ResetCount": [
+                                "SUCCEEDED"
+                            ]
+                        }
+                    }
+                },
+                "else": {
+                    "actions": {
+                        "Compose_BaseCount": {
+                            "type": "Compose",
+                            "inputs": "@if(equals(actions('Get_Entity')?['status'],'Succeeded'), coalesce(body('Get_Entity')?['attemptCount'], 0), 0)"
+                        },
+                        "Compose_NewCount": {
+                            "type": "Compose",
+                            "inputs": "@add(int(outputs('Compose_BaseCount')), 1)",
+                            "runAfter": {
+                                "Compose_BaseCount": [
+                                    "SUCCEEDED"
+                                ]
+                            }
+                        },
+                        "Upsert_UpdateCount": {
+                            "type": "ServiceProvider",
+                            "inputs": {
+                                "parameters": {
+                                    "tableName": "PatchAttempts",
+                                    "entity": {
+                                        "PartitionKey": "patchAttempt",
+                                        "RowKey": "@outputs('Compose_PatchId')",
+                                        "attemptCount": "@int(outputs('Compose_NewCount'))",
+                                        "lastStatus": "failed",
+                                        "lastUpdatedUtc": "@utcNow()"
+                                    },
+                                    "updateMode": "Merge"
+                                },
+                                "serviceProviderConfiguration": {
+                                    "connectionName": "azureTables",
+                                    "operationId": "upsertEntity",
+                                    "serviceProviderId": "/serviceProviders/azureTables"
+                                }
+                            },
+                            "runAfter": {
+                                "Compose_NewCount": [
+                                    "SUCCEEDED"
+                                ]
+                            }
+                        },
+                        "Condition_FailureLimit": {
+                            "type": "If",
+                            "expression": {
+                                "greaterOrEquals": [
+                                    "@int(outputs('Compose_NewCount'))",
+                                    3
+                                ]
+                            },
+                            "actions": {
+                                "Send_email_(V4)_1": {
+                                    "type": "ApiConnection",
+                                    "inputs": {
+                                        "host": {
+                                            "connection": {
+                                                "referenceName": "sendgrid"
+                                            }
+                                        },
+                                        "method": "post",
+                                        "body": {
+                                            "from": "noreply@akersolutions.com",
+                                            "to": "kiran.cavale@cognizant.com,jyotirmoy.bhardwaj@akersolutions.com,trond.martin.augustson@akersolutions.com",
+                                            "subject": "Failure limit reached (Attempt @{outputs('Compose_NewCount')}): @{outputs('Compose_PatchId')}",
+                                            "text": "<p class=\"editor-paragraph\">Failure limit reached for Patch ID: @{outputs('Compose_PatchId')}</p><p class=\"editor-paragraph\">Total attempts: @{outputs('Compose_NewCount')}</p>",
+                                            "ishtml": true
+                                        },
+                                        "path": "/v4/mail/send"
+                                    }
+                                }
+                            },
+                            "else": {
+                                "actions": {
+                                    "Send_email_(V4)_2": {
+                                        "type": "ApiConnection",
+                                        "inputs": {
+                                            "host": {
+                                                "connection": {
+                                                    "referenceName": "sendgrid"
+                                                }
+                                            },
+                                            "method": "post",
+                                            "body": {
+                                                "from": "noreply@akersolutions.com",
+                                                "to": "kiran.cavale@cognizant.com,jyotirmoy.bhardwaj@akersolutions.com,trond.martin.augustson@akersolutions.com",
+                                                "subject": "Patch applied failed (Attempt @{outputs('Compose_NewCount')}): @{outputs('Compose_PatchId')}",
+                                                "text": "<p class=\"editor-paragraph\">Patch applied failed for Patch ID: @{outputs('Compose_PatchId')}</p><p class=\"editor-paragraph\">Attempt number: @{outputs('Compose_NewCount')}</p>",
+                                                "ishtml": true
+                                            },
+                                            "path": "/v4/mail/send"
+                                        }
+                                    }
+                                }
+                            },
+                            "runAfter": {
+                                "Upsert_UpdateCount": [
+                                    "SUCCEEDED"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "runAfter": {
+                    "Parse_JSON": [
+                        "SUCCEEDED"
+                    ]
+                }
+            }
+        },
+        "outputs": {}
+    },
+    "kind": "stateful"
