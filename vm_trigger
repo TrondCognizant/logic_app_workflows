@@ -1,0 +1,31 @@
+{
+    "definition": {
+        "$schema": "https://schema.microsoft.com/schemas/2016-06-01/workflowdefinition.json#",
+        "contentVersion": "1.0.0.0",
+        "parameters": {},
+        "triggers": {
+            "When_a_HTTP_request_is_received": {
+                "type": "Request",
+                "kind": "Http"
+            }
+        },
+        "actions": {
+            "HTTP_Trigger_VM": {
+                "type": "Http",
+                "inputs": {
+                    "uri": "http://10.134.51.43:443/trigger",
+                    "method": "POST",
+                    "body": {
+                        "action": "Run_Safran_Report",
+                        "request_id": "@guid()",
+                        "timestamp": "@utcNow()",
+                        "vm_target": "hck-tapp49"
+                    }
+                },
+                "runAfter": {}
+            }
+        },
+        "outputs": {}
+    },
+    "kind": "stateful"
+}
